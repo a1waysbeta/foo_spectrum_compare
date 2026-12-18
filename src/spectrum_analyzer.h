@@ -98,6 +98,14 @@ public:
     void set_title_format(const char* fmt) { m_title_format = fmt ? fmt : ""; }
     const char* get_title_format() const { return m_title_format.c_str(); }
 
+    // 可选：分析结束后向控制台输出一行分项统计（解码量、seek 次数、
+    // FFT 次数、分项耗时等）。默认关闭 —— 每次选歌都刷控制台对普通
+    // 用户只是噪声；需要排查扫描性能时可在右键菜单打开。
+    // 用原子量是因为 SpectrumAnalyzer 被多个分析线程共享，而开关由
+    // GUI 线程写入。
+    void set_console_log(bool on) { m_console_log.store(on, std::memory_order_relaxed); }
+    bool get_console_log() const { return m_console_log.load(std::memory_order_relaxed); }
+
     // ================================================================
     // 用编译好的 titleformat 脚本求值一个轨道标签，并注入分析链路
     // 独有的字段（目前是 %analysis_samplerate%，见 .cpp 的 T7 段）。
@@ -127,6 +135,7 @@ private:
     window_function_t m_window = WINDOW_DEFAULT;
     int m_target_frames = 800; // target number of time columns
     std::string m_title_format = "%title%";
+    std::atomic<bool> m_console_log{ false };
 
     // ================================================================
     // 每列的平均帧数 = MAX_SEEK_POINTS_PER_COLUMN × 运行期算出的 burst

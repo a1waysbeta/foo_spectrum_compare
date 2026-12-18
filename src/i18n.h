@@ -42,6 +42,7 @@ enum strid_t {
     S_ANALYZING,             // "Analyzing..." status
     S_ERROR,                 // "Error: " prefix
     S_DARK_TITLE_BAR,        // popup-only toggle
+    S_CONSOLE_LOG,           // standalone toggle
     STRID_COUNT,
 };
 

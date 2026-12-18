@@ -48,6 +48,9 @@ static const char* const g_strings[STRID_COUNT][LANG_COUNT] = {
     { "Error: ",              "\xe9\x94\x99\xe8\xaf\xaf\xef\xbc\x9a " },
     // S_DARK_TITLE_BAR
     { "Dark title bar",       "\xe6\xb7\xb1\xe8\x89\xb2\xe6\xa0\x87\xe9\xa2\x98\xe6\xa0\x8f" },
+    // S_CONSOLE_LOG
+    { "Console log (per track)",
+      "\xe6\x8e\xa7\xe5\x88\xb6\xe5\x8f\xb0\xe8\xbe\x93\xe5\x87\xba\xe6\x89\xab\xe6\x8f\x8f\xe6\x9d\xa1\xe7\x9b\xae" },
 };
 
 const char* i18n(strid_t id, language_t lang) {

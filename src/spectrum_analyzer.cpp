@@ -1020,7 +1020,9 @@ bool SpectrumAnalyzer::analyze(metadb_handle_ptr track, SpectrumData& out, abort
         // 成立说明每个取样点仍只解 1 个块。一旦不成立就是跨块了，
         // decode 会成倍上涨 —— 这三个数就是为了让这件事一眼可见。
         // ================================================================
-        {
+        // 仅在用户显式开启「Console log (per track)」时输出。
+        // 默认静默：普通用户不需要每次选歌都在控制台看到一行扫描统计。
+        if (m_console_log.load(std::memory_order_relaxed)) {
             const double total_ms = t_total.query() * 1000.0;
             const int64_t planned = (int64_t)(out.duration * out.sample_rate);
             const int decoded_permille = planned > 0
