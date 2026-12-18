@@ -42,30 +42,32 @@ jobs:
         path: foo_spectrum_compare
         fetch-depth: 1
 
+    # foobar2000-sdk-modified 使用 Commits171-SDK-2026-12-03 版本
     - name: Checkout Foobar2000 SDK
       uses: actions/checkout@v6
       with:
         repository: reupen/foobar2000-sdk-modified
-        ref: f56be547d34468da2ff47fcf49eacee41b6f42b1
+        ref: ad85d98b7390a2693b3edca6212026be932f3c44
         path: foo_spectrum_compare/lib/columns_ui/foobar2000
         fetch-depth: 1
 
+    # PFC 使用 Commits122-SDK-2026-12-03 版本
     - name: Checkout PFC
       uses: actions/checkout@v6
       with:
         repository: reupen/pfc-modified
-        ref: 75053edf649b41b2202fcc7b9c5c3848a0e9a8cb
+        ref: 9d2b31dcedd792dfd543c36812964ab768ca9594
         path: foo_spectrum_compare/lib/columns_ui/pfc
         fetch-depth: 1
 
     # libPPUI: spectrum_window.cpp uses WIN32_OP from libPPUI/win32_op.h.
     # reupen/foobar2000-sdk-modified does not include libPPUI, so it is
-    # extracted from the official foobar2000 SDK archive (pinned 2026-10-01,
+    # extracted from the official foobar2000 SDK archive (pinned 2026-12-03,
     # the same SDK version the reupen forks are based on).
     - name: Download official SDK and extract libPPUI
       shell: pwsh
       run: |
-        $sdkUrl = "https://www.foobar2000.org/downloads/SDK-2026-10-01.7z"
+        $sdkUrl = "https://www.foobar2000.org/downloads/SDK-2026-12-03.7z"
         $zip = "$env:TEMP\fb2k_sdk.7z"
         Invoke-WebRequest -Uri $sdkUrl -OutFile $zip
         7z x $zip -o"$env:TEMP\fb2k_sdk" | Out-Null
