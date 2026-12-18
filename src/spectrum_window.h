@@ -5,6 +5,8 @@
 #include "i18n.h"
 #include <thread>
 #include <atomic>
+#include <array>
+#include <chrono>
 
 // GUID for our UI element
 static const GUID guid_spectrum_compare =
@@ -31,7 +33,7 @@ static const char* DEFAULT_TITLE_FORMAT =
     "[ \xe2\x86\x92 %analysis_samplerate% Hz]"
     " | $info(channels) CH | %path%";
 
-// Config storage GUIDs — 5 persisted settings.  The numerical values and
+// Config storage GUIDs — persisted settings.  The numerical values and
 // relative order of the palette/max_tracks/axis/title entries are part
 // of the versioned .fth / ui_element_config binary format and must not
 // be changed (see spectrum_window.cpp build_instance_config /
@@ -52,6 +54,10 @@ static const GUID guid_cfg_show_db_scale =
     { 0x71829304, 0xb5c6, 0xd7e8, { 0xf9, 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x70 } };
 static const GUID guid_cfg_pseudo_transparency =
     { 0x82930415, 0xc6d7, 0xe8f9, { 0x0a, 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x70, 0x81 } };
+static const GUID guid_cfg_dark_title_bar =
+    { 0x93041526, 0xd7e8, 0xf90a, { 0x1b, 0x2c, 0x3d, 0x4e, 0x5f, 0x70, 0x81, 0x92 } };
+static const GUID guid_cfg_console_log =
+    { 0xa4152637, 0xe8f9, 0x0a1b, { 0x2c, 0x3d, 0x4e, 0x5f, 0x70, 0x81, 0x92, 0xa3 } };
 
 // Persistent config storage (static globals, registered once at startup).
 // Defined as static so they persist across window creation/destruction.
@@ -63,6 +69,8 @@ extern cfg_int g_cfg_palette;
 extern cfg_int g_cfg_language;
 extern cfg_bool g_cfg_show_db_scale;
 extern cfg_bool g_cfg_pseudo_transparency;
+extern cfg_bool g_cfg_dark_title_bar;
+extern cfg_bool g_cfg_console_log;
 
 // Menu command IDs — values are arbitrary but unique within this window's
 // command range.  Do NOT reuse numbers across different IDs because
@@ -85,6 +93,8 @@ extern cfg_bool g_cfg_pseudo_transparency;
 #define IDM_LANG_CHINESE  1031
 #define IDM_TOGGLE_DB_SCALE 1024
 #define IDM_TOGGLE_PSEUDO_TRANSPARENCY 1025
+#define IDM_TOGGLE_DARK_TITLE_BAR 1026
+#define IDM_TOGGLE_CONSOLE_LOG 1027
 
 // Holds per-track spectrum state
 struct TrackSpectrum {
@@ -202,6 +212,7 @@ public:
         MSG_WM_ERASEBKGND(OnEraseBkgnd)
         MSG_WM_PAINT(OnPaint)
         MSG_WM_SIZE(OnSize)
+        MSG_WM_SHOWWINDOW(OnShowWindow)
         MSG_WM_CONTEXTMENU(OnContextMenu)
         MSG_WM_TIMER(OnTimer)
         MSG_WM_SETFOCUS(OnSetFocus)
@@ -218,6 +229,8 @@ public:
         COMMAND_ID_HANDLER_EX(IDM_TOGGLE_TIME_AXIS, OnToggleTimeAxis)
         COMMAND_ID_HANDLER_EX(IDM_TOGGLE_DB_SCALE, OnToggleDbScale)
         COMMAND_ID_HANDLER_EX(IDM_TOGGLE_PSEUDO_TRANSPARENCY, OnTogglePseudoTransparency)
+        COMMAND_ID_HANDLER_EX(IDM_TOGGLE_DARK_TITLE_BAR, OnToggleDarkTitleBar)
+        COMMAND_ID_HANDLER_EX(IDM_TOGGLE_CONSOLE_LOG, OnToggleConsoleLog)
         COMMAND_ID_HANDLER_EX(IDM_EDIT_TITLE_FORMAT,  OnEditTitleFormat)
         COMMAND_ID_HANDLER_EX(IDM_RESET_TITLE_FORMAT, OnResetTitleFormat)
         COMMAND_ID_HANDLER_EX(IDM_LANG_ENGLISH,  OnLanguage)
@@ -231,6 +244,7 @@ private:
     LRESULT OnEraseBkgnd(CDCHandle dc);
     void OnPaint(CDCHandle);
     void OnSize(UINT nType, CSize size);
+    void OnShowWindow(BOOL bShow, UINT nStatus);
     void OnContextMenu(CWindow wnd, CPoint point);
     void OnTimer(UINT_PTR nIDEvent);
     void OnSetFocus(CWindow wndOld);
@@ -242,6 +256,8 @@ private:
     void OnToggleTimeAxis(UINT uNotifyCode, int nID, CWindow wndCtl);
     void OnToggleDbScale(UINT uNotifyCode, int nID, CWindow wndCtl);
     void OnTogglePseudoTransparency(UINT uNotifyCode, int nID, CWindow wndCtl);
+    void OnToggleDarkTitleBar(UINT uNotifyCode, int nID, CWindow wndCtl);
+    void OnToggleConsoleLog(UINT uNotifyCode, int nID, CWindow wndCtl);
     void OnEditTitleFormat(UINT uNotifyCode, int nID, CWindow wndCtl);
     void OnResetTitleFormat(UINT uNotifyCode, int nID, CWindow wndCtl);
     void OnLanguage(UINT uNotifyCode, int nID, CWindow wndCtl);
@@ -259,6 +275,13 @@ private:
     static LRESULT CALLBACK parent_subclass_proc(
         HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
         UINT_PTR uIdSubclass, DWORD_PTR dwRefData);
+
+    // Dark title bar override for the popup host (View → Spectrum Compare).
+    // Applies DWMWA_USE_IMMERSIVE_DARK_MODE to the top-level host window.
+    // Never touches foobar2000's own main window.
+    bool is_popup_mode() const;
+    void apply_dark_title_bar();
+    void restore_title_bar_to_theme();
 
     // Spectrum rendering
     // 返回实际绘制出的像素宽度（渐进显示时可能小于 rc 宽度），
@@ -278,6 +301,21 @@ private:
     void start_analysis_for_track(size_t index);
     void analysis_worker(metadb_handle_ptr handle, std::shared_ptr<TrackSpectrum> target);
 
+    // ================= 可见性感知 =================
+    // 面板可能被放进带隐藏属性的容器（DUI/CUI 标签容器、foo_uie_jsplitter
+    // 的脚本容器等）。隐藏时后台解码 + FFT 完全没必要继续烧 CPU，
+    // 所以这里把「窗口是否真的可见」作为分析启动的前置条件：
+    //   * 隐藏 → 中止所有在跑的 worker；
+    //   * 可见 → 为尚未就绪的轨道重新起线程。
+    // 判定顺序：IsWindowVisible（沿祖先链检查 WS_VISIBLE）→ 根窗口是否
+    // 最小化 → 客户区是否为零尺寸 → 是否被移出所有显示器 → 是否被同一
+    // 宿主的兄弟窗口完全盖住。
+    bool compute_panel_visible() const;
+    // force=false 时按 m_vis_check_due 节流（见 TIMER_REPAINT）。
+    void refresh_visibility(bool force = false);
+    void pause_analysis();
+    void resume_analysis();
+
     // Runtime config (mirrors of cfg vars for fast access)
     int m_max_tracks = 4;
     palette_t m_palette = PALETTE_SOX;
@@ -285,6 +323,8 @@ private:
     bool m_show_time_axis = true;
     bool m_show_db_scale = true;
     bool m_pseudo_transparency = false;
+    bool m_dark_title_bar = false;
+    bool m_console_log = false;
     pfc::string8 m_title_format = DEFAULT_TITLE_FORMAT;
     language_t m_language = LANG_DEFAULT;
 
@@ -299,6 +339,20 @@ private:
     std::vector<std::shared_ptr<TrackSpectrum>> m_tracks;
     std::mutex m_tracks_mutex;
     std::atomic<bool> m_shutdown{ false };
+    // 正在运行的扫描 worker 数量。轨道被中止后可能已从 m_tracks 里移除
+    // （隐藏暂停、切换选轨、刷新都会换掉 TrackSpectrum 对象），所以析构
+    // 不能只检查 m_tracks —— 必须等到所有线程真正退出，否则它们会访问
+    // 已销毁的互斥量与成员。
+    std::atomic<int> m_active_workers{ 0 };
+
+    // 最近一次观测到的可见性状态。可能被播放列表回调（update_selection）
+    // 读取，所以用原子量；写入只发生在 GUI 线程的 refresh_visibility()。
+    std::atomic<bool> m_visible{ false };
+    // 下一次允许做祖先链可见性探测的时刻（节流用，GUI 线程）。
+    ULONGLONG m_vis_check_due = 0;
+    // initialize_window() 完成前不做可见性判定：Create() 期间的 WM_SIZE
+    // 会提前触发探测，而那时组件还没准备好开始分析。
+    bool m_vis_enabled = false;
 
     // Snapshot of the last selection that update_selection() actually processed
     // as "needing re-analysis".  Avoids spurious re-analysis when Enter in the
@@ -339,6 +393,32 @@ private:
 
     static const UINT_PTR TIMER_REPAINT = 1;
     static const UINT_PTR TIMER_END_EDIT = 2;
+    static const UINT_PTR TIMER_PARENT_WATCH = 4;
+
+    // ================= 伪透明背景监视 =================
+    // The host does not tell us when it repaints behind the panel. While
+    // pseudo transparency is on, TIMER_PARENT_WATCH (100 ms) checks whether
+    // this panel or an ancestor (e.g. a floating container) moved by
+    // comparing a 3-RECT geometry key, and compares the parent's captured
+    // pixels with the last capture — every 250 ms for a few seconds after
+    // startup / a change / a new track, and every second otherwise (plus a
+    // cost-based throttle so capturing stays a small share of UI time).
+    // Only a changed capture triggers Invalidate(). Mechanism adapted from
+    // foo_modernplaylist's parent background watcher.
+    void watch_parent_background();
+    void parent_busy(ULONGLONG duration_ms);
+    void check_parent_background();
+    bool capture_parent_pixels(uint8_t* out, int w, int h);
+    bool capture_parent_changed(int w, int h);
+    std::array<RECT, 3> current_parent_key() const;
+
+    bool m_parent_watch = false;
+    ULONGLONG m_parent_busy_until = 0;
+    ULONGLONG m_parent_move_due = 0;
+    ULONGLONG m_parent_check_due = 0;
+    std::array<RECT, 3> m_parent_key{};
+    std::vector<uint8_t> m_parent_pixels, m_parent_scratch;
+    int m_parent_w = 0, m_parent_h = 0;
     static const UINT WM_SPECTRUM_READY = WM_USER + 100;
     static const UINT_PTR IDC_INLINE_TITLE_EDIT = 2001;
     static const UINT_PTR IDC_PARENT_SUBCLASS = 3;

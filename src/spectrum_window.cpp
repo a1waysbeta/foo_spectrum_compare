@@ -3,8 +3,16 @@
 #include "i18n.h"
 #include <helpers/BumpableElem.h>
 #include <helpers/atl-misc.h>
+// UI_EXTENSION_VERSION（Columns UI SDK 版本字符串）定义在这里。
+// 组件信息页会把它和 FOOBAR2000_SDK_VERSION 一起展示。
+#include <columns_ui-sdk/ui_extension.h>
 #include <algorithm>
 #include <cmath>
+
+// 把 FOOBAR2000_SDK_VERSION（整数形式的日期，如 20250307）展开成字符串。
+// 需要两层宏：单层会把参数直接字符串化成 "FOOBAR2000_SDK_VERSION"。
+#define SC_STRINGIFY_(x) #x
+#define SC_STRINGIFY(x) SC_STRINGIFY_(x)
 
 // Static config storage (registered once at program startup)
 cfg_bool g_cfg_show_freq_axis(guid_cfg_show_freq_axis, true);
@@ -15,6 +23,8 @@ cfg_int g_cfg_palette(guid_cfg_palette, (int)PALETTE_SOX);
 cfg_int g_cfg_language(guid_cfg_language, (int)LANG_DEFAULT);
 cfg_bool g_cfg_show_db_scale(guid_cfg_show_db_scale, true);
 cfg_bool g_cfg_pseudo_transparency(guid_cfg_pseudo_transparency, false);
+cfg_bool g_cfg_dark_title_bar(guid_cfg_dark_title_bar, false);
+cfg_bool g_cfg_console_log(guid_cfg_console_log, false);
 
 SpectrumCompareWindow::SpectrumCompareWindow(
     ui_element_config::ptr config,
@@ -37,6 +47,8 @@ SpectrumCompareWindow::SpectrumCompareWindow(
     m_show_time_axis = g_cfg_show_time_axis;
     m_show_db_scale = g_cfg_show_db_scale;
     m_pseudo_transparency = g_cfg_pseudo_transparency;
+    m_dark_title_bar = g_cfg_dark_title_bar;
+    m_console_log = g_cfg_console_log;
     m_title_format = g_cfg_title_format.get();
     m_max_tracks = (int)g_cfg_max_tracks;
     m_palette = (palette_t)pfc::clip_t<int>(
@@ -45,6 +57,7 @@ SpectrumCompareWindow::SpectrumCompareWindow(
         (int)g_cfg_language, 0, (int)LANG_COUNT - 1);
 
     m_analyzer.set_title_format(m_title_format.c_str());
+    m_analyzer.set_console_log(m_console_log);
 
     // Apply the serialized instance configuration if present.
     set_configuration(std::move(config));
@@ -81,6 +94,7 @@ SpectrumCompareWindow::~SpectrumCompareWindow() {
     if (m_hWnd) {
         KillTimer(TIMER_REPAINT);
         KillTimer(TIMER_END_EDIT);
+        KillTimer(TIMER_PARENT_WATCH);
     }
 
     // Unregister playlist callback
@@ -90,15 +104,11 @@ SpectrumCompareWindow::~SpectrumCompareWindow() {
 
     // Wait for analysis threads to notice abort and exit.
     // analyze() catches abort_exception via catch(...) and marks analyzing=false.
+    // Track count alone is not enough: aborted tracks may already have been
+    // swapped out of m_tracks (selection change, hidden-panel pause, refresh),
+    // so the authoritative signal is the worker counter.
     for (int i = 0; i < 200; i++) {
-        bool any_running = false;
-        {
-            std::lock_guard<std::mutex> lock(m_tracks_mutex);
-            for (auto& t : m_tracks) {
-                if (t->analyzing) { any_running = true; break; }
-            }
-        }
-        if (!any_running) break;
+        if (m_active_workers.load(std::memory_order_acquire) == 0) break;
         Sleep(10);
     }
 }
@@ -128,6 +138,23 @@ void SpectrumCompareWindow::initialize_window(HWND parent) {
     // from its system menu. This runs after Create(parent) so m_hWnd is valid.
     subclass_parent_window();
 
+    // If we're inside the popup host, apply the persisted dark-title-bar
+    // override (no-op when embedded, or when the toggle is off and we
+    // haven't overridden anything).
+    apply_dark_title_bar();
+
+    // Start watching the host background if pseudo transparency is on.
+    if (m_pseudo_transparency) {
+        m_parent_key = current_parent_key();
+        watch_parent_background();
+    }
+
+    // Establish the initial visibility before the first selection pass:
+    // a panel placed inside an inactive tab or a hidden script container
+    // must not start decoding in the background.
+    m_visible = compute_panel_visible();
+    m_vis_enabled = true;
+
     // Initial selection update
     update_selection();
 }
@@ -138,8 +165,10 @@ void SpectrumCompareWindow::initialize_window(HWND parent) {
 // Binary layout of the ui_element_config payload we write / read.
 // Versioned so we can append fields without breaking old .fth files.
 //
-//   uint32_t version         ; 4 (v1 = no language, v2 = no db_scale,
-//                                    v3 = no pseudo_transparency)
+//   uint32_t version         ; 6 (v1 = no language, v2 = no db_scale,
+//                                    v3 = no pseudo_transparency,
+//                                    v4 = no dark_title_bar,
+//                                    v5 = no console_log)
 //   uint32_t max_tracks      ; 1..4
 //   uint32_t palette         ; palette_t (0..PALETTE_COUNT-1)
 //   uint8_t  show_freq_axis  ; 0 / 1
@@ -148,6 +177,8 @@ void SpectrumCompareWindow::initialize_window(HWND parent) {
 //   uint8_t  language        ; language_t (0=EN, 1=ZH)  [v2+]
 //   uint8_t  show_db_scale   ; 0 / 1                      [v3+]
 //   uint8_t  pseudo_transparency ; 0 / 1                  [v4+]
+//   uint8_t  dark_title_bar  ; 0 / 1                      [v5+]
+//   uint8_t  console_log     ; 0 / 1                      [v6+]
 //
 // v1 readers stop after title_format and ignore the language byte,
 // which is fine — language defaults to English on old .fth files.
@@ -155,8 +186,12 @@ void SpectrumCompareWindow::initialize_window(HWND parent) {
 // defaults to true (dB axis visible).
 // v3 readers stop after show_db_scale and ignore pseudo_transparency,
 // which defaults to false (opaque background).
+// v4 readers stop after pseudo_transparency and ignore dark_title_bar,
+// which defaults to false (title bar follows foobar2000's theme).
+// v5 readers stop after dark_title_bar and ignore console_log, which
+// defaults to false (silent analysis, see v1.7 default change).
 // ============================================================
-static constexpr uint32_t kConfigMagicVersion = 4u;
+static constexpr uint32_t kConfigMagicVersion = 6u;
 static constexpr int        kMinMaxTracks = 1;
 static constexpr int        kMaxMaxTracks = 4;
 
@@ -168,7 +203,9 @@ static ui_element_config::ptr build_instance_config(
     const char* title_format,
     language_t language,
     bool show_db_scale,
-    bool pseudo_transparency)
+    bool pseudo_transparency,
+    bool dark_title_bar,
+    bool console_log)
 {
     ui_element_config_builder b;
     b << kConfigMagicVersion;
@@ -186,6 +223,8 @@ static ui_element_config::ptr build_instance_config(
         (int)language, 0, (int)LANG_COUNT - 1);
     b << (uint8_t)(show_db_scale ? 1u : 0u);
     b << (uint8_t)(pseudo_transparency ? 1u : 0u);
+    b << (uint8_t)(dark_title_bar ? 1u : 0u);
+    b << (uint8_t)(console_log ? 1u : 0u);
     return b.finish(SpectrumCompareWindow::g_get_guid());
 }
 
@@ -202,6 +241,8 @@ void SpectrumCompareWindow::set_configuration(ui_element_config::ptr config) {
     bool new_show_time = m_show_time_axis;
     bool new_show_db = m_show_db_scale;
     bool new_pseudo = m_pseudo_transparency;
+    bool new_dark_title_bar = m_dark_title_bar;
+    bool new_console_log = m_console_log;
     pfc::string8 new_title = m_title_format;
     language_t new_language = m_language;
 
@@ -242,6 +283,18 @@ void SpectrumCompareWindow::set_configuration(ui_element_config::ptr config) {
                     uint8_t pt = 0;
                     parser >> pt;
                     new_pseudo = (pt != 0);
+                }
+                // v5+ adds dark_title_bar after pseudo_transparency.
+                if (version >= 5u) {
+                    uint8_t dtb = 0;
+                    parser >> dtb;
+                    new_dark_title_bar = (dtb != 0);
+                }
+                // v6+ adds console_log after dark_title_bar.
+                if (version >= 6u) {
+                    uint8_t cl = 0;
+                    parser >> cl;
+                    new_console_log = (cl != 0);
                 }
             }
             // (Earlier experimental versions of this file wrote extra
@@ -287,6 +340,18 @@ void SpectrumCompareWindow::set_configuration(ui_element_config::ptr config) {
         g_cfg_pseudo_transparency = new_pseudo;
         changed_something = true;
     }
+    if (new_dark_title_bar != m_dark_title_bar) {
+        m_dark_title_bar = new_dark_title_bar;
+        g_cfg_dark_title_bar = new_dark_title_bar;
+        // Non-client area only — no repaint / re-analysis needed.
+        if (m_dark_title_bar) apply_dark_title_bar();
+        else restore_title_bar_to_theme();
+    }
+    if (new_console_log != m_console_log) {
+        m_console_log = new_console_log;
+        g_cfg_console_log = m_console_log;
+        m_analyzer.set_console_log(m_console_log);
+    }
     if (strcmp(new_title.get_ptr(), m_title_format.get_ptr()) != 0) {
         m_title_format = new_title;
         g_cfg_title_format.set(new_title);
@@ -316,7 +381,7 @@ ui_element_config::ptr SpectrumCompareWindow::get_configuration() {
         m_max_tracks, m_palette,
         m_show_freq_axis, m_show_time_axis,
         m_title_format.get_ptr(), m_language, m_show_db_scale,
-        m_pseudo_transparency);
+        m_pseudo_transparency, m_dark_title_bar, m_console_log);
     m_config = fresh;
     return fresh;
 }
@@ -332,12 +397,21 @@ ui_element_config::ptr SpectrumCompareWindow::g_get_default_configuration() {
         (language_t)pfc::clip_t<int>(
             (int)g_cfg_language, 0, (int)LANG_COUNT - 1),
         (bool)g_cfg_show_db_scale,
-        (bool)g_cfg_pseudo_transparency);
+        (bool)g_cfg_pseudo_transparency,
+        (bool)g_cfg_dark_title_bar,
+        (bool)g_cfg_console_log);
 }
 
 void SpectrumCompareWindow::notify(const GUID& p_what, t_size p_param1, const void* p_param2, t_size p_param2size) {
+    (void)p_param1; (void)p_param2; (void)p_param2size;
     if (p_what == ui_element_notify_colors_changed || p_what == ui_element_notify_font_changed) {
         Invalidate();
+        // foobar2000 just re-applied its theme (including possibly the
+        // popup host's DWMWA_USE_IMMERSIVE_DARK_MODE).  If our "Dark title
+        // bar" override is on, re-assert it; otherwise let foobar's new
+        // value take effect (apply_dark_title_bar → reads current DWM
+        // value and writes it back as a no-op).
+        apply_dark_title_bar();
     }
 }
 
@@ -470,8 +544,12 @@ void SpectrumCompareWindow::update_selection() {
         }
     }
 
-    // Start analysis for new tracks that need it (outside lock to avoid deadlock)
-    for (size_t i = 0; i < m_tracks.size(); i++) {
+    // Start analysis for new tracks that need it (outside lock to avoid deadlock).
+    // Hidden panel (inactive tab, collapsed splitter pane, JS script container
+    // …) keeps the tracks queued as "not ready"; resume_analysis() picks them
+    // up as soon as the panel is visible again.
+    const bool visible = m_visible.load(std::memory_order_relaxed);
+    for (size_t i = 0; visible && i < m_tracks.size(); i++) {
         bool need_start = false;
         {
             std::lock_guard<std::mutex> lock(m_tracks_mutex);
@@ -488,10 +566,19 @@ void SpectrumCompareWindow::update_selection() {
     // the fast path can return on subsequent identical callbacks.
     m_last_selection.assign(max_tracks_sz, selected, display_count);
 
+    // New track(s): hosts often repaint art/background around track changes,
+    // so check the pseudo-transparency capture more often for a few seconds.
+    if (m_parent_watch) parent_busy(2000);
+
     Invalidate();
 }
 
 void SpectrumCompareWindow::start_analysis_for_track(size_t index) {
+    // Single chokepoint for "start decoding": never launch a worker while the
+    // panel is hidden or the component is shutting down.  resume_analysis()
+    // calls back into this function when visibility returns.
+    if (m_shutdown || !m_visible.load(std::memory_order_relaxed)) return;
+
     metadb_handle_ptr handle;
     std::shared_ptr<TrackSpectrum> trackPtr;
     {
@@ -504,9 +591,148 @@ void SpectrumCompareWindow::start_analysis_for_track(size_t index) {
     }
 
     // Capture shared_ptr to keep the TrackSpectrum alive even if removed from m_tracks.
-    std::thread([this, handle, trackPtr]() {
-        analysis_worker(handle, trackPtr);
-    }).detach();
+    // The worker counter is incremented before the thread starts so that the
+    // destructor can never observe zero while a thread is on its way up.
+    m_active_workers.fetch_add(1, std::memory_order_relaxed);
+    try {
+        std::thread([this, handle, trackPtr]() {
+            analysis_worker(handle, trackPtr);
+            m_active_workers.fetch_sub(1, std::memory_order_release);
+        }).detach();
+    } catch (...) {
+        m_active_workers.fetch_sub(1, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(m_tracks_mutex);
+        if (index < m_tracks.size() && m_tracks[index] == trackPtr) {
+            m_tracks[index]->analyzing = false;
+        }
+    }
+}
+
+// ============================================================
+// Visibility-driven analysis
+// ------------------------------------------------------------
+// The panel can be hosted inside containers that hide their children
+// (DUI/CUI tab stacks, foo_uie_jsplitter script panes, collapsed
+// splitters …).  While hidden there is no reason to keep decoding and
+// running FFTs, so analysis is suspended and restarted on demand.
+//
+// Detection is purely Win32: IsWindowVisible() already walks the whole
+// ancestor chain and returns FALSE when any parent lacks WS_VISIBLE.
+// On top of that we treat a minimized root window, a zero-sized client
+// area, a pane parked off-screen and a pane fully covered by a sibling of
+// the same host as "not visible".  Hosts are not guaranteed to send us
+// WM_SHOWWINDOW when an ancestor is toggled, so TIMER_REPAINT also
+// re-probes the state at a throttled rate (see refresh_visibility).
+// ============================================================
+
+bool SpectrumCompareWindow::compute_panel_visible() const {
+    if (m_hWnd == NULL || !::IsWindow(m_hWnd)) return false;
+    if (m_shutdown) return false;
+
+    // Ancestor-aware visibility: a hidden tab container / script container
+    // clears its own WS_VISIBLE, which IsWindowVisible propagates to us.
+    if (!::IsWindowVisible(m_hWnd)) return false;
+
+    // Minimized main window (or floating popup) — nothing is on screen.
+    HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+    if (root != NULL && ::IsIconic(root)) return false;
+
+    // Zero-sized layout slot (host collapsed the pane): nothing to draw.
+    RECT rc{};
+    ::GetClientRect(m_hWnd, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) return false;
+
+    // Some hosts "hide" a pane by parking it completely outside every
+    // monitor instead of clearing WS_VISIBLE.
+    if (::MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTONULL) == NULL) return false;
+
+    // Occlusion by a same-host sibling.  Tab containers may keep the
+    // inactive pane alive with WS_VISIBLE intact and merely cover it with
+    // the active pane.  Probe the centre point and, if the window found
+    // there belongs to the SAME top-level host, treat us as hidden.
+    // A foreign top-level window (another application, a menu, a tooltip)
+    // is deliberately ignored: being covered by something outside our own
+    // host is not "hidden inside a container".
+    POINT center{ rc.right / 2, rc.bottom / 2 };
+    ::ClientToScreen(m_hWnd, &center);
+    HWND hit = ::WindowFromPoint(center);
+    if (hit != NULL && hit != m_hWnd && !::IsChild(m_hWnd, hit)) {
+        HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+        if (root != NULL && ::GetAncestor(hit, GA_ROOT) == root) return false;
+    }
+
+    return true;
+}
+
+void SpectrumCompareWindow::refresh_visibility(bool force) {
+    if (m_shutdown || m_hWnd == NULL || !m_vis_enabled) return;
+
+    const ULONGLONG now = GetTickCount64();
+    if (!force && now < m_vis_check_due) return;
+    m_vis_check_due = now + 500;
+
+    const bool vis = compute_panel_visible();
+    if (vis == m_visible.load(std::memory_order_relaxed)) return;
+    m_visible = vis;
+
+    if (vis) resume_analysis();
+    else pause_analysis();
+}
+
+void SpectrumCompareWindow::pause_analysis() {
+    // Collect the in-flight workers under the lock, abort them outside it:
+    // a worker may be inside publish_partial(), which holds m_tracks_mutex.
+    std::vector<std::shared_ptr<TrackSpectrum>> aborted;
+    {
+        std::lock_guard<std::mutex> lock(m_tracks_mutex);
+        for (auto& t : m_tracks) {
+            if (t->analyzing) aborted.push_back(t);
+        }
+    }
+    if (aborted.empty()) return;
+
+    for (auto& t : aborted) {
+        try { t->abort.abort(); } catch (...) {}
+    }
+
+    // abort_callback_impl cannot be reset once cancelled, so an aborted
+    // track can never be restarted in place.  Swap in a fresh object now:
+    // the dying worker keeps the old one alive through its shared_ptr, and
+    // analysis_worker()/publish_partial() compare object identity against
+    // m_tracks, so it can no longer publish into the replacement.
+    std::lock_guard<std::mutex> lock(m_tracks_mutex);
+    for (auto& old : aborted) {
+        for (auto& t : m_tracks) {
+            if (t == old) {
+                auto fresh = std::make_shared<TrackSpectrum>();
+                fresh->handle = old->handle;
+                t = fresh;
+                break;
+            }
+        }
+    }
+}
+
+void SpectrumCompareWindow::resume_analysis() {
+    if (m_shutdown || m_hWnd == NULL) return;
+
+    // Pick up any selection change that arrived while hidden.  This usually
+    // short-circuits on an unchanged selection snapshot, which is exactly
+    // why the explicit pending scan below is required.
+    update_selection();
+
+    std::vector<size_t> pending;
+    {
+        std::lock_guard<std::mutex> lock(m_tracks_mutex);
+        for (size_t i = 0; i < m_tracks.size(); ++i) {
+            const auto& t = m_tracks[i];
+            if (!t->data.ready && !t->data.error && !t->analyzing) {
+                pending.push_back(i);
+            }
+        }
+    }
+    for (size_t idx : pending) start_analysis_for_track(idx);
+    if (IsWindow()) Invalidate();
 }
 
 void SpectrumCompareWindow::analysis_worker(metadb_handle_ptr handle, std::shared_ptr<TrackSpectrum> target) {
@@ -615,10 +841,13 @@ void SpectrumCompareWindow::analysis_worker(metadb_handle_ptr handle, std::share
     try {
         m_analyzer.analyze(handle, data, target->abort, publish_partial);
     } catch (...) {
-        // aborted or failed; mark as done so destructor/selection update can proceed
+        // aborted or failed; mark as done so destructor/selection update can proceed.
+        // Match by object identity (not by handle): a paused track has already
+        // been swapped for a fresh TrackSpectrum, and this dying worker must
+        // not clear the analyzing flag of its replacement.
         std::lock_guard<std::mutex> lock(m_tracks_mutex);
         for (auto& t : m_tracks) {
-            if (t->handle == handle) {
+            if (t == target) {
                 t->analyzing = false;
                 break;
             }
@@ -631,9 +860,11 @@ void SpectrumCompareWindow::analysis_worker(metadb_handle_ptr handle, std::share
     {
         std::lock_guard<std::mutex> lock(m_tracks_mutex);
         if (m_shutdown) return;
-        // Re-find target in case list changed
+        // Re-find target in case list changed.  Identity match only: if the
+        // track was swapped out (refresh / pause-while-hidden), this result
+        // belongs to a dead object and must not be published.
         for (auto& t : m_tracks) {
-            if (t->handle == handle) {
+            if (t == target) {
                 t->data = std::move(data);
                 t->analyzing = false;
                 t->needs_repaint = true;
@@ -1618,10 +1849,43 @@ void SpectrumCompareWindow::render_db_scale(CDCHandle dc, const RECT& bar_rc, co
 // ============================================================
 
 void SpectrumCompareWindow::OnSize(UINT nType, CSize size) {
+    // Our own geometry changed: this repaint recaptures the parent pixels
+    // anyway, so refresh the watcher's key/capture state instead of letting
+    // the watch timer fire an extra full repaint for the same change.
+    if (m_pseudo_transparency) {
+        m_parent_key = current_parent_key();
+        m_parent_pixels.clear();
+    }
+    // A host may reveal/hide a pane purely by resizing it (collapsed splitter
+    // gives us a 0×0 client area), so re-evaluate visibility on every resize.
+    refresh_visibility(false);
     Invalidate();
 }
 
+void SpectrumCompareWindow::OnShowWindow(BOOL bShow, UINT /*nStatus*/) {
+    SetMsgHandled(FALSE);
+    if (m_shutdown) return;
+    if (!bShow) {
+        // Fast path: the host is hiding us right now (tab switch away,
+        // collapsed pane).  Pause immediately — the WM_SHOWWINDOW payload is
+        // more reliable here than probing, because WS_VISIBLE may still be
+        // set while the message is in flight.
+        if (m_visible.exchange(false)) pause_analysis();
+        // Re-probe shortly after the hide has actually taken effect.
+        m_vis_check_due = GetTickCount64() + 150;
+        return;
+    }
+    // Shown: probe now and once again shortly after, because ancestors may
+    // not have settled their WS_VISIBLE state yet.
+    refresh_visibility(true);
+    m_vis_check_due = GetTickCount64() + 150;
+}
+
 void SpectrumCompareWindow::OnTimer(UINT_PTR nIDEvent) {
+    if (nIDEvent == TIMER_PARENT_WATCH) {
+        check_parent_background();
+        return;
+    }
     if (nIDEvent == TIMER_END_EDIT) {
         // Fire-and-forget timer: the subclass proc set m_edit_commit and
         // started this timer to defer end_inline_title_format_edit() out of
@@ -1635,6 +1899,11 @@ void SpectrumCompareWindow::OnTimer(UINT_PTR nIDEvent) {
         return;
     }
     if (nIDEvent == TIMER_REPAINT) {
+        // Cheap, throttled visibility probe (≈2 Hz).  Hosts do not always
+        // notify children when a container is hidden, so polling is the
+        // safety net for the pause/resume logic.
+        refresh_visibility(false);
+
         // Check if any track needs repaint
         bool need = false;
         {
@@ -1711,17 +1980,22 @@ LRESULT SpectrumCompareWindow::OnSpectrumReady(UINT uMsg, WPARAM wParam, LPARAM 
 //   [4..6]   Palette        ▶  Spectrum / SoX / Mono       (3 leaves)
 //   [7..9]   Axes           ▶  Freq / Time / dB            (3 leaves)
 //   [10]     Pseudo-transparency                            (1 leaf)
-//   [11..12] Title format   ▶  Edit / Reset                (2 leaves)
-//   [13..14] Language       ▶  English / Chinese           (2 leaves)
-//   [15]     Refresh analysis                              (1 leaf)
+//   [11]     Console log (per-track scan entries)            (1 leaf)
+//   [12..13] Title format   ▶  Edit / Reset                (2 leaves)
+//   [14..15] Language       ▶  English / Chinese           (2 leaves)
+//   [16]     Refresh analysis                              (1 leaf)
+//   [17]     Dark title bar — POPUP MODE ONLY, omitted
+//            when the panel is embedded                    (0..1 leaf)
 static constexpr size_t kCountIdx     = 0;
 static constexpr size_t kPaletteIdx   = 4;
 static constexpr size_t kAxesIdx      = 7;
 static constexpr size_t kPseudoIdx    = 10;
-static constexpr size_t kTitleIdx     = 11;
-static constexpr size_t kLangIdx      = 13;
-static constexpr size_t kRefreshIdx   = 15;
-static constexpr size_t kTotalLeaves  = 16;
+static constexpr size_t kConsoleIdx   = 11;
+static constexpr size_t kTitleIdx     = 12;
+static constexpr size_t kLangIdx      = 14;
+static constexpr size_t kRefreshIdx   = 16;
+static constexpr size_t kDarkTitleBarIdx = 17;
+static constexpr size_t kTotalLeaves  = 18;
 
 // Helper: narrow UTF-8 -> wide for Win32 menu APIs.
 static void append_menu_i18n(HMENU hmenu, UINT flags, UINT id, strid_t sid, language_t lang) {
@@ -1801,7 +2075,9 @@ static std::vector<UINT> build_settings_block(HMENU p_menu, unsigned p_id_base,
                                               int max_tracks, palette_t palette,
                                               bool show_freq, bool show_time,
                                               bool show_db, bool pseudo_transparency,
-                                              language_t lang) {
+                                              bool console_log,
+                                              language_t lang,
+                                              bool popup_mode, bool dark_title_bar) {
     std::vector<UINT> leaf_idms;
     leaf_idms.reserve(kTotalLeaves);
 
@@ -1842,6 +2118,13 @@ static std::vector<UINT> build_settings_block(HMENU p_menu, unsigned p_id_base,
                      p_id_base + (unsigned)leaf_idms.size(), S_PSEUDO_TRANSPARENCY, lang);
     leaf_idms.push_back(IDM_TOGGLE_PSEUDO_TRANSPARENCY);
 
+    // Console log — off by default; only users debugging scan performance
+    // want one console line per analyzed track.
+    PFC_ASSERT(leaf_idms.size() == kConsoleIdx);
+    append_menu_i18n(p_menu, MF_STRING | (console_log ? MF_CHECKED : 0),
+                     p_id_base + (unsigned)leaf_idms.size(), S_CONSOLE_LOG, lang);
+    leaf_idms.push_back(IDM_TOGGLE_CONSOLE_LOG);
+
     WIN32_OP_D(::AppendMenu(p_menu, MF_SEPARATOR, 0, _T("")));
 
     // Title format submenu
@@ -1871,7 +2154,17 @@ static std::vector<UINT> build_settings_block(HMENU p_menu, unsigned p_id_base,
     append_menu_i18n(p_menu, MF_STRING, p_id_base + (unsigned)leaf_idms.size(), S_REFRESH, lang);
     leaf_idms.push_back(IDM_REFRESH);
 
-    PFC_ASSERT(leaf_idms.size() == kTotalLeaves);
+    // Dark title bar — only meaningful for the popup host's caption, so the
+    // item is omitted entirely when the panel is embedded in the main window.
+    if (popup_mode) {
+        PFC_ASSERT(leaf_idms.size() == kDarkTitleBarIdx);
+        WIN32_OP_D(::AppendMenu(p_menu, MF_SEPARATOR, 0, _T("")));
+        append_menu_i18n(p_menu, MF_STRING | (dark_title_bar ? MF_CHECKED : 0),
+                         p_id_base + (unsigned)leaf_idms.size(), S_DARK_TITLE_BAR, lang);
+        leaf_idms.push_back(IDM_TOGGLE_DARK_TITLE_BAR);
+    }
+
+    PFC_ASSERT(leaf_idms.size() == (popup_mode ? kTotalLeaves : kTotalLeaves - 1));
     return leaf_idms;
 }
 
@@ -1948,7 +2241,8 @@ void SpectrumCompareWindow::edit_mode_context_menu_build(const POINT& /*p_point*
     m_edit_mode_cmd_to_idm = build_settings_block(
         p_menu, p_id_base, m_max_tracks, m_palette,
         m_show_freq_axis, m_show_time_axis, m_show_db_scale,
-        m_pseudo_transparency, m_language);
+        m_pseudo_transparency, m_console_log, m_language,
+        is_popup_mode(), m_dark_title_bar);
 }
 
 void SpectrumCompareWindow::edit_mode_context_menu_command(
@@ -1988,12 +2282,16 @@ void SpectrumCompareWindow::OnContextMenu(CWindow wnd, CPoint point) {
     CMenu menu;
     WIN32_OP(menu.CreatePopupMenu() != NULL);
 
-    // Build settings block with id_base = 0, so each leaf's cmd id is a
-    // 0-based index we can look up in `leaf_idms`.
+    // Build settings block with id_base = 1. TrackPopupMenu returns 0 both
+    // when the menu is cancelled AND when the menu item with command id 0 is
+    // chosen — with id_base = 0 the first leaf ("1 track") got id 0 and was
+    // indistinguishable from a cancel, making the 1-track option inert.
+    constexpr unsigned k_menu_id_base = 1;
     const std::vector<UINT> leaf_idms = build_settings_block(
-        menu, 0, m_max_tracks, m_palette,
+        menu, k_menu_id_base, m_max_tracks, m_palette,
         m_show_freq_axis, m_show_time_axis, m_show_db_scale,
-        m_pseudo_transparency, m_language);
+        m_pseudo_transparency, m_console_log, m_language,
+        is_popup_mode(), m_dark_title_bar);
 
     CPoint ptShow = point;
     if (ptShow.x == -1 && ptShow.y == -1) {
@@ -2009,8 +2307,8 @@ void SpectrumCompareWindow::OnContextMenu(CWindow wnd, CPoint point) {
         0, m_hWnd, NULL
     );
 
-    if (cmd > 0) {
-        const size_t idx = (size_t)cmd;
+    if (cmd >= (int)k_menu_id_base) {
+        const size_t idx = (size_t)cmd - k_menu_id_base;
         if (idx < leaf_idms.size() && leaf_idms[idx] != 0) {
             SendMessage(WM_COMMAND, MAKEWPARAM(leaf_idms[idx], 0), 0);
         }
@@ -2126,7 +2424,176 @@ void SpectrumCompareWindow::OnTogglePseudoTransparency(UINT uNotifyCode, int nID
     (void)uNotifyCode; (void)nID; (void)wndCtl;
     m_pseudo_transparency = !m_pseudo_transparency;
     g_cfg_pseudo_transparency = m_pseudo_transparency;
+    if (m_pseudo_transparency) {
+        // Fresh capture state, then watch the host background for changes.
+        m_parent_pixels.clear();
+        m_parent_key = current_parent_key();
+        watch_parent_background();
+    } else if (m_parent_watch) {
+        KillTimer(TIMER_PARENT_WATCH);
+        m_parent_watch = false;
+    }
     Invalidate();
+}
+
+void SpectrumCompareWindow::OnToggleDarkTitleBar(UINT uNotifyCode, int nID, CWindow wndCtl) {
+    (void)uNotifyCode; (void)nID; (void)wndCtl;
+    m_dark_title_bar = !m_dark_title_bar;
+    g_cfg_dark_title_bar = m_dark_title_bar;
+    // Non-client area only — DWM repaints the caption itself.
+    if (m_dark_title_bar) apply_dark_title_bar();
+    else restore_title_bar_to_theme();
+}
+
+void SpectrumCompareWindow::OnToggleConsoleLog(UINT uNotifyCode, int nID, CWindow wndCtl) {
+    (void)uNotifyCode; (void)nID; (void)wndCtl;
+    m_console_log = !m_console_log;
+    g_cfg_console_log = m_console_log;
+    // Only affects future scan reports — no repaint / re-analysis needed.
+    m_analyzer.set_console_log(m_console_log);
+}
+
+// ============================================================
+// Pseudo transparency — parent background watcher
+// ------------------------------------------------------------
+// Adapted from foo_modernplaylist (artwork_win.h / playlist_view.cpp):
+//   * TIMER_PARENT_WATCH fires every 100 ms.
+//   * A 3-RECT geometry key (this window + its parent in root coordinates,
+//     plus the root client rect) detects moves of this panel or any
+//     ancestor — including floating containers, which never send us
+//     WM_SIZE/WINDOWPOSCHANGED.
+//   * Otherwise the parent's pixels (captured via WM_ERASEBKGND into a DIB)
+//     are memcmp'd with the last capture: every 250 ms while "busy"
+//     (3 s after startup, 2 s after a detected change or a new track),
+//     every 1 s when idle, and never faster than 20x the last capture cost
+//     so watching stays a negligible share of UI-thread time.
+//   * Only a changed capture causes Invalidate(); OnPaint then repaints
+//     the parent's background into our surface as usual.
+// ============================================================
+
+std::array<RECT, 3> SpectrumCompareWindow::current_parent_key() const {
+    std::array<RECT, 3> key{};
+    HWND parent = ::GetParent(m_hWnd);
+    HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+    if (root) {
+        // :: prefix — ATL's CWindow::GetClientRect(HWND-less) would otherwise
+        // shadow the Win32 API and reject the two-argument form.
+        ::GetClientRect(m_hWnd, &key[0]);
+        ::MapWindowPoints(m_hWnd, root, reinterpret_cast<POINT*>(&key[0]), 2);
+        if (parent) {
+            ::GetClientRect(parent, &key[1]);
+            ::MapWindowPoints(parent, root, reinterpret_cast<POINT*>(&key[1]), 2);
+        }
+        ::GetClientRect(root, &key[2]);
+    }
+    return key;
+}
+
+void SpectrumCompareWindow::watch_parent_background() {
+    if (m_parent_watch || !m_hWnd || m_shutdown) return;
+    m_parent_watch = true;
+    parent_busy(3000);
+    SetTimer(TIMER_PARENT_WATCH, 100, NULL);
+}
+
+void SpectrumCompareWindow::parent_busy(ULONGLONG duration_ms) {
+    const ULONGLONG now = GetTickCount64();
+    m_parent_busy_until = (std::max)(m_parent_busy_until, now + duration_ms);
+    m_parent_check_due = (std::min)(m_parent_check_due, now);
+}
+
+bool SpectrumCompareWindow::capture_parent_pixels(uint8_t* out, int w, int h) {
+    HWND parent = ::GetParent(m_hWnd);
+    if (!parent || w <= 0 || h <= 0) return false;
+    HDC wnd_dc = ::GetDC(m_hWnd);
+    if (!wnd_dc) return false;
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = w;
+    info.bmiHeader.biHeight = -h;  // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(wnd_dc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    HDC mem = CreateCompatibleDC(wnd_dc);
+    bool captured = false;
+    if (mem && bmp && bits) {
+        HGDIOBJ old = SelectObject(mem, bmp);
+        int saved = SaveDC(mem);
+        if (saved) {
+            POINT origin{};
+            ::MapWindowPoints(m_hWnd, parent, &origin, 1);
+            OffsetWindowOrgEx(mem, origin.x, origin.y, nullptr);
+            SendMessageW(parent, WM_ERASEBKGND, reinterpret_cast<WPARAM>(mem), 0);
+            RestoreDC(mem, saved);
+            GdiFlush();  // finish GDI writes before reading the DIB's pixels
+            memcpy(out, bits, (size_t)w * (size_t)h * 4);
+            captured = true;
+        }
+        SelectObject(mem, old);
+    }
+    if (mem) DeleteDC(mem);
+    if (bmp) DeleteObject(bmp);
+    ::ReleaseDC(m_hWnd, wnd_dc);
+    return captured;
+}
+
+bool SpectrumCompareWindow::capture_parent_changed(int w, int h) {
+    m_parent_scratch.assign((size_t)w * (size_t)h * 4, 0);
+    // Fill with the host background colour first so a failed capture still
+    // produces deterministic pixels (and a one-time repaint), not garbage.
+    const COLORREF bg = m_callback->query_std_color(ui_color_background);
+    for (size_t i = 0; i < m_parent_scratch.size(); i += 4) {
+        m_parent_scratch[i] = GetBValue(bg);
+        m_parent_scratch[i + 1] = GetGValue(bg);
+        m_parent_scratch[i + 2] = GetRValue(bg);
+        m_parent_scratch[i + 3] = 255;
+    }
+    capture_parent_pixels(m_parent_scratch.data(), w, h);
+    m_parent_key = current_parent_key();
+    if (w == m_parent_w && h == m_parent_h
+        && m_parent_pixels.size() == m_parent_scratch.size()
+        && memcmp(m_parent_pixels.data(), m_parent_scratch.data(), m_parent_scratch.size()) == 0) {
+        return false;
+    }
+    m_parent_pixels.swap(m_parent_scratch);
+    m_parent_w = w;
+    m_parent_h = h;
+    return true;
+}
+
+void SpectrumCompareWindow::check_parent_background() {
+    if (!m_pseudo_transparency || m_shutdown) {
+        KillTimer(TIMER_PARENT_WATCH);
+        m_parent_watch = false;
+        return;
+    }
+    if (!IsWindowVisible() || ::IsIconic(::GetAncestor(m_hWnd, GA_ROOT))) return;
+    RECT r{};
+    GetClientRect(&r);
+    if (r.right <= 0 || r.bottom <= 0 || (uint64_t)r.right * (uint64_t)r.bottom > 16000000) return;
+
+    const ULONGLONG now = GetTickCount64();
+    const auto key = current_parent_key();
+    const bool moved = !std::equal(key.begin(), key.end(), m_parent_key.begin(),
+        [](const RECT& a, const RECT& b) { return EqualRect(&a, &b) != FALSE; });
+    if (now < (moved ? m_parent_move_due : m_parent_check_due)) return;
+
+    const auto started = std::chrono::steady_clock::now();
+    const bool changed = capture_parent_changed(r.right, r.bottom);
+    const ULONGLONG cost = (ULONGLONG)std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - started).count();
+
+    if (changed) {
+        parent_busy(2000);
+        Invalidate();
+    }
+    // Keep capturing to a small share of the UI thread's time.
+    m_parent_move_due = now + cost * 3;
+    m_parent_check_due = now + (std::max<ULONGLONG>)(now < m_parent_busy_until ? 250 : 1000, cost * 20);
 }
 
 // ============================================================
@@ -2402,10 +2869,35 @@ LRESULT CALLBACK SpectrumCompareWindow::parent_subclass_proc(
     HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR dwRefData)
 {
-    (void)uIdSubclass;
+    (void)uIdSubclass; (void)wParam; (void)lParam;
     SpectrumCompareWindow* self = (SpectrumCompareWindow*)dwRefData;
 
     switch (uMsg) {
+    case WM_SHOWWINDOW:
+        // The immediate host (DUI/CUI tab container, splitter pane, popup
+        // host) is being hidden/shown.  Child windows do not necessarily get
+        // their own WM_SHOWWINDOW in this case, so react here too and keep
+        // the background analysis state in sync with the visible panel.
+        if (self != NULL && !self->m_shutdown) {
+            if (wParam == FALSE) {
+                if (self->m_visible.exchange(false)) self->pause_analysis();
+                self->m_vis_check_due = GetTickCount64() + 150;
+            } else {
+                self->refresh_visibility(true);
+                self->m_vis_check_due = GetTickCount64() + 150;
+            }
+        }
+        break;
+    case WM_THEMECHANGED:
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+        // foobar2000's theme switch (deep-light / light-dark) arrives on
+        // the popup host as WM_THEMECHANGED.  WM_SETTINGCHANGE /
+        // WM_SYSCOLORCHANGE are the same signal on older systems.  In
+        // either case foobar has just written its own DWMWA value — if
+        // our override is on we must re-assert it.
+        if (self) self->apply_dark_title_bar();
+        break;
     case WM_INITMENUPOPUP: {
         HMENU menu = (HMENU)wParam;
         BOOL is_sys_menu = (BOOL)HIWORD(lParam);
@@ -2436,6 +2928,124 @@ LRESULT CALLBACK SpectrumCompareWindow::parent_subclass_proc(
 }
 
 // ============================================================
+// Dark title bar (popup host)
+// ------------------------------------------------------------
+// The View → Spectrum Compare popup window gets a standard themed
+// caption from foobar2000's popup host: white in light mode, dark in
+// dark mode. In light mode the bright caption is glaring next to the
+// spectrogram, so we offer a popup-only menu toggle that sets
+// DWMWA_USE_IMMERSIVE_DARK_MODE on the top-level host window.
+//
+// Note this is the non-client-area counterpart of the better-known
+// SetWindowTheme(hwnd, L"DarkMode_Explorer", ...) trick — that one
+// darkens *client-area* controls (tooltips, listviews, scrollbars);
+// the caption is owned by DWM and only reacts to the DWM attribute.
+// ============================================================
+namespace {
+typedef HRESULT(WINAPI* DwmSetWindowAttribute_t)(HWND, DWORD, LPCVOID, DWORD);
+typedef HRESULT(WINAPI* DwmGetWindowAttribute_t)(HWND, DWORD, PVOID, DWORD);
+
+struct dwm_api_t {
+    DwmSetWindowAttribute_t set_attr = nullptr;
+    DwmGetWindowAttribute_t get_attr = nullptr;
+    dwm_api_t() {
+        // Runtime-load so no dwmapi.lib link dependency is needed.
+        if (HMODULE m = ::LoadLibraryW(L"dwmapi.dll")) {
+            set_attr = (DwmSetWindowAttribute_t)::GetProcAddress(m, "DwmSetWindowAttribute");
+            get_attr = (DwmGetWindowAttribute_t)::GetProcAddress(m, "DwmGetWindowAttribute");
+        }
+    }
+};
+static const dwm_api_t& dwm_api() { static const dwm_api_t api; return api; }
+
+// DWMWA_USE_IMMERSIVE_DARK_MODE is 20 on Win10 2004+ / Win11 (documented
+// since then) and 19 on Win10 1809–1909 (undocumented). Try 20 first and
+// fall back to 19 so the toggle works on every supported OS release.
+static void dwm_set_dark_caption(HWND hwnd, BOOL dark) {
+    if (!dwm_api().set_attr) return;
+    if (FAILED(dwm_api().set_attr(hwnd, 20, &dark, sizeof(dark))))
+        dwm_api().set_attr(hwnd, 19, &dark, sizeof(dark));
+}
+static bool dwm_get_dark_caption(HWND hwnd, BOOL& out) {
+    if (!dwm_api().get_attr) return false;
+    if (SUCCEEDED(dwm_api().get_attr(hwnd, 20, &out, sizeof(out)))) return true;
+    return SUCCEEDED(dwm_api().get_attr(hwnd, 19, &out, sizeof(out)));
+}
+
+// DwmSetWindowAttribute only sets a property — it does not repaint the
+// non-client area. Force an NC redraw so the caption swaps synchronously.
+static void refresh_caption(HWND hwnd) {
+    ::SetWindowPos(hwnd, NULL, 0, 0, 0, 0,
+        SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+} // namespace
+
+bool SpectrumCompareWindow::is_popup_mode() const {
+    if (m_hWnd == NULL) return false;
+    HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+    if (root == NULL) return false;
+
+    // Require a known main window before judging anything.  During startup
+    // layout restore core_api::get_main_window() can still be NULL while
+    // our panel already exists; back then this check used to fail open,
+    // we mistook foobar2000's own main window for the popup host, and
+    // wrote a light caption onto it — killing the dark theme's title bar
+    // on a fresh install.  Bailing out when the main window is unknown is
+    // always safe: the popup host only ever appears at runtime, long after
+    // the main window exists.
+    HWND fb_main = core_api::get_main_window();
+    if (fb_main == NULL) return false;
+
+    // Embedded: the top-level ancestor is foobar2000's main window.
+    if (root == fb_main) return false;
+
+    // Anything else top-level with a real caption is the popup host
+    // (or a floating container, where a dark caption is equally useful).
+    const LONG_PTR style = ::GetWindowLongPtrW(root, GWL_STYLE);
+    return (style & WS_CAPTION) == WS_CAPTION;
+}
+
+void SpectrumCompareWindow::apply_dark_title_bar() {
+    // Only an explicit override against the popup host's caption is allowed.
+    // When embedded (or when the override is off) this is a strict no-op so
+    // foobar2000 keeps full ownership of its own title bar.
+    if (m_hWnd == NULL || !m_dark_title_bar || !is_popup_mode()) return;
+    HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+    if (root == NULL) return;
+
+    // Force the caption to dark — this OVERRIDES whatever foobar2000
+    // (or the system) last wrote. Every call re-writes TRUE so that
+    // even if foobar flips it back on a theme change or repaint, the
+    // next WM_THEMECHANGED / WM_SETTINGCHANGE will re-establish it.
+    dwm_set_dark_caption(root, TRUE);
+    refresh_caption(root);
+}
+
+void SpectrumCompareWindow::restore_title_bar_to_theme() {
+    // Called when the override is switched OFF: hand the popup host's
+    // caption back to foobar2000, matching its CURRENT theme.
+    //
+    // We must read the preference from foobar2000's MAIN window, not from
+    // the popup host: while the override was ON we pinned the host's own
+    // DWMWA value to TRUE on every theme change, so reading it back would
+    // just return our own stale value.  The main window is the one handle
+    // we never write to.
+    if (m_hWnd == NULL) return;
+    HWND fb_main = core_api::get_main_window();
+    if (fb_main == NULL) return;
+    HWND root = ::GetAncestor(m_hWnd, GA_ROOT);
+    if (root == NULL || root == fb_main) return;
+    if ((::GetWindowLongPtrW(root, GWL_STYLE) & WS_CAPTION) != WS_CAPTION) return;
+
+    BOOL dark = FALSE;
+    // Unreadable preference → leave the caption untouched; foobar2000
+    // rewrites it on its next theme change anyway.
+    if (!dwm_get_dark_caption(fb_main, dark)) return;
+    dwm_set_dark_caption(root, dark);
+    refresh_caption(root);
+}
+
+// ============================================================
 // Component registration
 // ============================================================
 
@@ -2462,11 +3072,13 @@ namespace {
     // Component version info
     DECLARE_COMPONENT_VERSION(
         "Spectrum Compare",
-        "1.4",
+        "1.7",
         "Vertical spectrogram comparison panel for selected tracks. Spek-style coloring.\n\n"
         "Authors: TRAE AI Coding Assistant, always beta, Asion\n\n"
         "Select one or more tracks in the playlist to view their spectrograms.\n"
         "Right-click to set display count (1-4), palette, axes, or refresh.\n"
-        "Useful for comparing audio quality and frequency content across tracks."
+        "Useful for comparing audio quality and frequency content across tracks.\n\n"
+        "foobar2000 SDK: " SC_STRINGIFY(FOOBAR2000_SDK_VERSION) "\n"
+        "Columns UI SDK: " UI_EXTENSION_VERSION
     );
 }
