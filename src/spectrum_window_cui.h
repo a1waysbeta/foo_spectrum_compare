@@ -99,7 +99,9 @@ public:
     void get_name(pfc::string_base& out) const override { out = "Spectrum Compare"; }
     void get_category(pfc::string_base& out) const override { out = "Visualisations"; }
     unsigned get_type() const override { return uie::type_panel; }
-    bool get_short_name(pfc::string_base& out) const override { out = "Spectrum"; return true; }
+    // CUI 的面板列表/标签优先使用短名称，必须与 get_name() 保持一致，
+    // 否则会显示成 "Spectrum"（与 DUI 下的 "Spectrum Compare" 不一致）。
+    bool get_short_name(pfc::string_base& out) const override { out = "Spectrum Compare"; return true; }
     bool get_description(pfc::string_base& out) const override {
         out = "Vertical spectrogram comparison for selected tracks (Spek-style).";
         return true;

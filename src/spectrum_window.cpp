@@ -189,7 +189,7 @@ void SpectrumCompareWindow::initialize_window(HWND parent) {
 // v4 readers stop after pseudo_transparency and ignore dark_title_bar,
 // which defaults to false (title bar follows foobar2000's theme).
 // v5 readers stop after dark_title_bar and ignore console_log, which
-// defaults to false (silent analysis, see v1.7 default change).
+// defaults to false (silent analysis, see the 1.8 default change).
 // ============================================================
 static constexpr uint32_t kConfigMagicVersion = 6u;
 static constexpr int        kMinMaxTracks = 1;
@@ -3072,7 +3072,7 @@ namespace {
     // Component version info
     DECLARE_COMPONENT_VERSION(
         "Spectrum Compare",
-        "1.7",
+        "1.8",
         "Vertical spectrogram comparison panel for selected tracks. Spek-style coloring.\n\n"
         "Authors: TRAE AI Coding Assistant, always beta, Asion\n\n"
         "Select one or more tracks in the playlist to view their spectrograms.\n"
